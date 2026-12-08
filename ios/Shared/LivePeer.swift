@@ -77,10 +77,15 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
     private var track: RTCVideoTrack?
     private var sender: RTCRtpSender?
     private let endpoint: URL
+    private let wsEndpoint: URL?
     private let credential: String
     private let fps: Int
     private let maxBitrate: Int
     private let session: URLSession
+    private var wsTask: URLSessionWebSocketTask?
+    private var wsConnected = false
+    private var lastWsPing = Date.distantPast
+    private var lastWsAttempt = Date.distantPast
     private var timer: DispatchSourceTimer?
     private var stopped = false
     private var epoch = -1
@@ -105,6 +110,13 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
         var components=URLComponents(string:"\(server)/api/rooms/\(roomID)/rtc")!
         if let slot=slot {components.queryItems=[URLQueryItem(name:"slot",value:String(slot))]}
         self.endpoint = components.url!
+        var wsComp = URLComponents(string: "\(server)/ws/rooms/\(roomID)")
+        if wsComp?.scheme == "https" { wsComp?.scheme = "wss" }
+        else if wsComp?.scheme == "http" { wsComp?.scheme = "ws" }
+        var wsQuery = [URLQueryItem(name: "role", value: "rtc")]
+        if let slot = slot { wsQuery.append(URLQueryItem(name: "slot", value: String(slot))) }
+        wsComp?.queryItems = wsQuery
+        self.wsEndpoint = wsComp?.url
         self.credential = credential; self.publisher = publisher; self.fps = fps; self.maxBitrate = maxBitrate; self.forceRelay = forceRelay
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 8; config.timeoutIntervalForResource = 12
@@ -116,9 +128,142 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
             guard self.timer == nil, !self.stopped else { return }
             self.remoteLog("LivePeer start() slot: \(self.slot)")
             self.initialOperation = self.publisher ? "reset" : "join"
+            self.connectWebSocket()
             let t = DispatchSource.makeTimerSource(queue: self.queue)
-            t.schedule(deadline: .now(), repeating: .seconds(1))
+            t.schedule(deadline: .now() + .milliseconds(400), repeating: .seconds(1))
             t.setEventHandler { [weak self] in self?.tick() }; self.timer = t; t.resume()
+        }
+    }
+    private func connectWebSocket() {
+        guard !stopped, wsTask == nil, let url = wsEndpoint else { return }
+        lastWsAttempt = Date()
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+        let task = session.webSocketTask(with: req)
+        wsTask = task
+        wsConnected = true
+        lastWsPing = Date()
+        task.resume()
+        receiveWebSocket(task)
+        if let op = initialOperation {
+            var dict: [String: Any] = ["op": op]
+            if op == "join" && !viewerName.isEmpty { dict["name"] = viewerName }
+            wsSendJSON(dict, on: task)
+        }
+    }
+    private func wsSendJSON(_ payload: [String: Any], on task: URLSessionWebSocketTask) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else { return }
+        task.send(.string(text)) { [weak self, weak task] error in
+            guard let self = self, let task = task else { return }
+            if error != nil {
+                self.queue.async { self.dropWebSocket(task) }
+            }
+        }
+    }
+    private func dropWebSocket(_ task: URLSessionWebSocketTask?) {
+        guard let task = task, wsTask === task else { return }
+        wsTask = nil
+        wsConnected = false
+        task.cancel(with: .goingAway, reason: nil)
+    }
+    private func receiveWebSocket(_ task: URLSessionWebSocketTask) {
+        task.receive { [weak self, weak task] result in
+            guard let self = self, let task = task else { return }
+            self.queue.async {
+                guard !self.stopped, self.wsTask === task else { return }
+                switch result {
+                case .failure:
+                    self.dropWebSocket(task)
+                case .success(let message):
+                    if case .string(let text) = message {
+                        self.handleWebSocketText(text)
+                    } else if case .data(let data) = message, let text = String(data: data, encoding: .utf8) {
+                        self.handleWebSocketText(text)
+                    }
+                    self.receiveWebSocket(task)
+                }
+            }
+        }
+    }
+    private func handleWebSocketText(_ text: String) {
+        guard let raw = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let type = obj["type"] as? String else { return }
+        if type == "pong" {
+            self.signalSuccess = Date()
+            return
+        }
+        if type == "closed" {
+            self.report("Phòng đã đóng hoặc quyền kết nối hết hạn.")
+            self.shutdown()
+            self.onEnded?()
+            return
+        }
+        if type == "error" {
+            let status = obj["status"] as? Int ?? 400
+            if status == 401 || status == 404 {
+                self.report("Phòng đã đóng hoặc quyền kết nối hết hạn.")
+                self.shutdown()
+                self.onEnded?()
+            } else if status == 409 && !self.publisher {
+                self.initialOperation = "join"
+                if let task = self.wsTask {
+                    var dict: [String: Any] = ["op": "join"]
+                    if !self.viewerName.isEmpty { dict["name"] = self.viewerName }
+                    self.wsSendJSON(dict, on: task)
+                }
+            }
+            return
+        }
+        if type == "state", let stateObj = obj["data"],
+           let stateData = try? JSONSerialization.data(withJSONObject: stateObj),
+           let state = try? JSONDecoder().decode(SignalState.self, from: stateData) {
+            self.initialOperation = nil
+            self.signalSuccess = Date()
+            self.relayAvailable = state.relayAvailable
+            self.setHasActiveViewer(state.viewer)
+            self.apply(state)
+        }
+    }
+    private func checkICEHealth() {
+        if self.publisher, hasActiveViewer, let peer = self.pc {
+            let iceState = peer.iceConnectionState
+            let isFailed = (iceState == .failed)
+            let isDisconnected = (iceState == .disconnected)
+            let waitingTooLong = iceState != .connected && iceState != .completed && Date().timeIntervalSince(self.stateStarted) > 25
+
+            if isFailed || isDisconnected || waitingTooLong {
+                if self.badSince == nil { self.badSince = Date() }
+                let badDuration = Date().timeIntervalSince(self.badSince!)
+                let shouldReset = (isFailed && badDuration > 6) || (isDisconnected && badDuration > 14) || (waitingTooLong && badDuration > 12)
+                if shouldReset && Date().timeIntervalSince(self.lastReset) > 18 {
+                    self.lastReset = Date(); self.badSince = nil; self.initialOperation = "reset"
+                    if self.wsConnected, let task = self.wsTask {
+                        self.wsSendJSON(["op": "reset"], on: task)
+                    }
+                    self.remoteLog("LivePeer resetting \(self.endpoint.query ?? "slot") due to persistent broken connection (state: \(iceState.rawValue), bad: \(Int(badDuration))s)")
+                    self.report(self.relayAvailable ? "Đang kết nối lại đường truyền…" : "Đang thử lại kết nối…")
+                }
+            } else if iceState == .connected || iceState == .completed {
+                self.badSince = nil
+            }
+        } else if !self.publisher, let peer = self.pc {
+            let iceState = peer.iceConnectionState
+            if iceState == .failed {
+                if self.badSince == nil { self.badSince = Date() }
+                if Date().timeIntervalSince(self.badSince!) > 8 && Date().timeIntervalSince(self.lastReset) > 15 {
+                    self.lastReset = Date(); self.badSince = nil; self.initialOperation = "join"
+                    if self.wsConnected, let task = self.wsTask {
+                        var dict: [String: Any] = ["op": "join"]
+                        if !self.viewerName.isEmpty { dict["name"] = self.viewerName }
+                        self.wsSendJSON(dict, on: task)
+                    }
+                    self.report("Đang kết nối lại luồng video...")
+                }
+            } else if iceState == .connected || iceState == .completed {
+                self.badSince = nil
+            }
         }
     }
     private func report(_ text: String) { onStatus?(text) }
@@ -142,8 +287,34 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
     }
     private func tick() {
         guard !stopped else { return }
-        // Only force re-join if we have NEVER had a successful signal AND
-        // the peer connection itself is not already connected/completed.
+        if !self.publisher && Date().timeIntervalSince(self.lastStats) > 3 {
+            self.lastStats = Date()
+            self.readStats()
+        }
+        checkICEHealth()
+
+        // WebSocket active mode: zero HTTP polling! Just send a tiny keepalive ping every 10s.
+        if wsConnected, let task = wsTask {
+            if let op = initialOperation {
+                var dict: [String: Any] = ["op": op]
+                if op == "join" && !viewerName.isEmpty { dict["name"] = viewerName }
+                wsSendJSON(dict, on: task)
+            } else if Date().timeIntervalSince(lastWsPing) >= 10 {
+                lastWsPing = Date()
+                wsSendJSON(["op": "ping"], on: task)
+            }
+            if Date().timeIntervalSince(signalSuccess) > 25 {
+                dropWebSocket(task)
+            }
+            return
+        }
+
+        // Periodically try upgrading back to WebSocket if previously disconnected
+        if wsTask == nil && Date().timeIntervalSince(lastWsAttempt) >= 8 {
+            connectWebSocket()
+        }
+
+        // HTTP Fallback mode (only active if WebSocket is unavailable)
         let peerConnected: Bool = {
             guard let pc = self.pc else { return false }
             return pc.iceConnectionState == .connected || pc.iceConnectionState == .completed
@@ -155,8 +326,6 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
         flushOperations()
         guard !pollBusy else { return }
 
-        // Adaptive polling: 1s during negotiation/recovery, 3s when idle or stably connected.
-        // Cuts HTTPS requests & cellular/Wi-Fi radio wakeups by ~67%, preventing heat & rate limits.
         let desiredInterval: TimeInterval = (initialOperation != nil || (hasActiveViewer && !peerConnected)) ? 1.0 : 3.0
         guard Date().timeIntervalSince(lastPollAt) >= desiredInterval else { return }
         lastPollAt = Date()
@@ -180,40 +349,13 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
             self.initialOperation = nil; self.signalSuccess = Date(); self.relayAvailable = state.relayAvailable
             self.setHasActiveViewer(state.viewer)
             self.apply(state)
-            if !self.publisher && Date().timeIntervalSince(self.lastStats) > 3 { self.lastStats = Date(); self.readStats() }
-            if self.publisher, state.viewer, let peer = self.pc {
-                let iceState = peer.iceConnectionState
-                let isFailed = (iceState == .failed)
-                let isDisconnected = (iceState == .disconnected)
-                let waitingTooLong = iceState != .connected && iceState != .completed && Date().timeIntervalSince(self.stateStarted) > 25
-                
-                if isFailed || isDisconnected || waitingTooLong {
-                    if self.badSince == nil { self.badSince = Date() }
-                    let badDuration = Date().timeIntervalSince(self.badSince!)
-                    let shouldReset = (isFailed && badDuration > 6) || (isDisconnected && badDuration > 14) || (waitingTooLong && badDuration > 12)
-                    if shouldReset && Date().timeIntervalSince(self.lastReset) > 18 {
-                        self.lastReset = Date(); self.badSince = nil; self.initialOperation = "reset"
-                        self.remoteLog("LivePeer resetting \(self.endpoint.query ?? "slot") due to persistent broken connection (state: \(iceState.rawValue), bad: \(Int(badDuration))s)")
-                        self.report(state.relayAvailable ? "Đang kết nối lại đường truyền…" : "Đang thử lại kết nối…")
-                    }
-                } else if iceState == .connected || iceState == .completed {
-                    self.badSince = nil
-                }
-            } else if !self.publisher, let peer = self.pc {
-                let iceState = peer.iceConnectionState
-                if iceState == .failed {
-                    if self.badSince == nil { self.badSince = Date() }
-                    if Date().timeIntervalSince(self.badSince!) > 8 && Date().timeIntervalSince(self.lastReset) > 15 {
-                        self.lastReset = Date(); self.badSince = nil; self.initialOperation = "join"
-                        self.report("Đang kết nối lại luồng video...")
-                    }
-                } else if iceState == .connected || iceState == .completed {
-                    self.badSince = nil
-                }
-            }
         }
     }
     private func send(_ payload: [String: Any]) {
+        if wsConnected, let task = wsTask {
+            wsSendJSON(payload, on: task)
+            return
+        }
         guard operations.count < 100 else { report("Quá nhiều tín hiệu; hãy kết nối lại."); return }
         operations.append(payload); flushOperations()
     }
@@ -455,6 +597,7 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
     private func shutdown() {
         guard !stopped else{return};stopped=true
         setHasActiveViewer(false)
+        wsConnected=false; wsTask?.cancel(with: .normalClosure, reason: nil); wsTask=nil
         timer?.cancel();timer=nil;pc?.delegate=nil;pc?.close();pc=nil;operations=[]
         source=nil;track=nil;capturer=nil;sender=nil;session.invalidateAndCancel()
     }

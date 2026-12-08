@@ -1,5 +1,6 @@
 import { createRTC } from './rtc.mjs';
 import { createKeyStore } from './key-store.mjs';
+import { acceptWebSocket } from './ws.mjs';
 import http from 'node:http';
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -77,15 +78,63 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
       ? now() - lastPublisherActivity > lease
       : now() - room.created > startupLease;
   }
+  function roomStatus(room) {
+    const slots = room.rtcSlots || [];
+    const activeSlots = slots.filter(x => x.viewer && now() - x.viewerAt < 25000);
+    const viewers = activeSlots.length;
+    const pubOnline = slots.some(x => x.publisherAt && now() - x.publisherAt < 15000) || (room.lastFrame > 0 && now() - room.lastFrame < 15000);
+    const live = activeSlots.filter(x => x.answer && now() - x.publisherAt < 15000).length;
+    const viewerList = activeSlots.map(x => ({ slot: slots.indexOf(x), name: x.viewerName || ('Đồng đội ' + (slots.indexOf(x) + 1)) }));
+    return { paired: !!room.paired, live: live > 0, viewer: viewers > 0, viewers, liveViewers: live, maxViewers: 6, viewerList, publisherOnline: pubOnline };
+  }
+  function closeRoomSockets(room) {
+    if (!room?.wsClients) return;
+    for (const c of [...room.wsClients]) {
+      try { c.ws.sendJSON({ type: 'closed' }); c.ws.close(4004, 'Room closed'); } catch {}
+    }
+    room.wsClients.clear();
+  }
+  function pushRoomStatus(room) {
+    if (!room?.wsClients?.size) return;
+    let payload = null;
+    for (const c of room.wsClients) {
+      if (c.role === 'status' && !c.ws.closed) {
+        if (!payload) payload = JSON.stringify({ type: 'status', data: roomStatus(room) });
+        c.ws.sendText(payload);
+      }
+    }
+  }
+  function pushSlotState(room, id, slotIndex, excludeWs = null) {
+    if (!room?.wsClients?.size || !Number.isInteger(slotIndex)) return;
+    for (const c of room.wsClients) {
+      if (c.role !== 'rtc' || c.ws.closed || c.ws === excludeWs) continue;
+      if (c.slot !== slotIndex) continue;
+      try {
+        const state = rtc(room, id, c.key, 'GET', undefined, slotIndex);
+        c.ws.sendJSON({ type: 'state', data: state });
+      } catch {}
+    }
+  }
   function cleanup() {
     for (const [id, r] of rooms) {
-      if (expired(r)) rooms.delete(id);
+      if (expired(r)) { closeRoomSockets(r); rooms.delete(id); }
       else if (now() - r.lastFrame > 10000) r.frame = null;
     }
     for (const [key, value] of pairs) if (now() > value.until || !rooms.has(value.id)) pairs.delete(key);
     for (const [key, value] of rates) if (now() >= value.until) rates.delete(key);
   }
   const interval = setInterval(cleanup, 5000); interval.unref();
+  const wsPingInterval = setInterval(() => {
+    for (const r of rooms.values()) {
+      if (!r.wsClients) continue;
+      for (const c of [...r.wsClients]) {
+        if (c.ws.closed) { r.wsClients.delete(c); continue; }
+        if (!c.ws.alive) { c.ws._finish(); continue; }
+        c.ws.alive = false;
+        c.ws.ping();
+      }
+    }
+  }, 20000); wsPingInterval.unref();
   function limited(key, cap, period) {
     if (!rates.has(key) && rates.size >= 10000) throw fail(503, 'Busy');
     let r = rates.get(key);
@@ -284,17 +333,16 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
           addLog('SERVER', `[RTC POST] room: ${id}, slot: ${slot || 0}, op: ${input?.op}, role: ${same(key, room.publishToken) ? 'PUB' : 'VIEW'}`);
         }
         if (rooms.get(id)!==room || expired(room)) throw fail(404,'Room closed');
-        send(200,rtc(room,id,key,req.method,input,slot));return;
+        const rtcResult = rtc(room,id,key,req.method,input,slot);
+        if (req.method === 'POST') {
+          pushSlotState(room, id, rtcResult.slot);
+          pushRoomStatus(room);
+        }
+        send(200,rtcResult);return;
       }
       if (action === 'status' && req.method === 'GET') {
         if (!same(bearer(req), room.publishToken)) throw fail(401, 'Unauthorized');
-        const slots=room.rtcSlots||[];
-        const activeSlots=slots.filter(x=>x.viewer&&now()-x.viewerAt<25000);
-        const viewers=activeSlots.length;
-        const pubOnline=slots.some(x=>x.publisherAt&&now()-x.publisherAt<15000)||(room.lastFrame>0&&now()-room.lastFrame<15000);
-        const live=activeSlots.filter(x=>x.answer&&now()-x.publisherAt<15000).length;
-        const viewerList=activeSlots.map(x=>({slot:slots.indexOf(x),name:x.viewerName||('Đồng đội '+(slots.indexOf(x)+1))}));
-        send(200, { paired: !!room.paired, live: live>0, viewer: viewers>0, viewers, liveViewers:live, maxViewers:6, viewerList, publisherOnline:pubOnline }); return;
+        send(200, roomStatus(room)); return;
       }
       if (action === 'pair' && req.method === 'POST') {
         if (!same(bearer(req), room.publishToken)) throw fail(401, 'Unauthorized');
@@ -314,6 +362,7 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
       }
       if (!action && req.method === 'DELETE') {
         if (!same(bearer(req), room.publishToken)) throw fail(401, 'Unauthorized');
+        closeRoomSockets(room);
         rooms.delete(id); send(204); return;
       }
       if (action === 'access' && req.method === 'POST') {
@@ -354,9 +403,98 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
       if (!res.headersSent && !res.destroyed) send(e.status || 500, { error: e.status ? e.message : 'Server error' });
     }
   });
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const m = /^\/ws\/rooms\/([A-Za-z0-9]{5,16})$/.exec(url.pathname);
+      if (!m) { socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
+      const id = m[1];
+      const room = rooms.get(id);
+      if (!room || expired(room)) {
+        if (room) { closeRoomSockets(room); rooms.delete(id); }
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); socket.destroy(); return;
+      }
+      const key = bearer(req) || url.searchParams.get('token') || '';
+      const role = url.searchParams.get('role') || 'rtc';
+      const isPub = same(key, room.publishToken);
+      const isViewer = !isPub && room.grants.has(key);
+      if ((role === 'status' && !isPub) || (!isPub && !isViewer)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return;
+      }
+      const ws = acceptWebSocket(req, socket, head);
+      if (!ws) return;
+
+      const rawSlot = url.searchParams.get('slot');
+      const parsedSlot = rawSlot !== null && rawSlot !== '' ? Number(rawSlot) : (isPub ? 0 : null);
+      const client = { ws, role, publisher: isPub, key, slot: Number.isInteger(parsedSlot) ? parsedSlot : null };
+      room.wsClients ||= new Set();
+      room.wsClients.add(client);
+
+      if (role === 'status') {
+        ws.sendJSON({ type: 'status', data: roomStatus(room) });
+      } else if (role === 'rtc') {
+        if (isPub && Number.isInteger(client.slot)) {
+          try {
+            const st = rtc(room, id, key, 'GET', undefined, client.slot);
+            ws.sendJSON({ type: 'state', data: st });
+            pushRoomStatus(room);
+          } catch {}
+        }
+        ws.on('message', text => {
+          if (rooms.get(id) !== room || expired(room)) {
+            ws.sendJSON({ type: 'closed' }); ws.close(4004, 'Room closed'); return;
+          }
+          let msg;
+          try { msg = JSON.parse(text); } catch { ws.sendJSON({ type: 'error', status: 400, error: 'Invalid JSON' }); return; }
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.op === 'ping') {
+            if (isPub && Number.isInteger(client.slot)) {
+              try { rtc(room, id, key, 'GET', undefined, client.slot); } catch {}
+            } else if (!isPub && Number.isInteger(client.slot)) {
+              try { rtc(room, id, key, 'GET', undefined, client.slot); } catch {}
+            }
+            ws.sendJSON({ type: 'pong' });
+            return;
+          }
+          try {
+            const res = rtc(room, id, key, 'POST', msg, client.slot);
+            if (Number.isInteger(res.slot)) client.slot = res.slot;
+            if (msg.op === 'rename' || msg.op === 'leave') {
+              ws.sendJSON({ type: 'ok', op: msg.op, data: res });
+            } else {
+              ws.sendJSON({ type: 'state', data: res });
+            }
+            if (Number.isInteger(res.slot)) {
+              pushSlotState(room, id, res.slot, ws);
+            }
+            pushRoomStatus(room);
+          } catch (e) {
+            ws.sendJSON({ type: 'error', status: e.status || 400, error: e.message || 'Signal error' });
+            if (e.status === 401 || e.status === 404) ws.close(4001, e.message || 'Unauthorized');
+          }
+        });
+      }
+
+      ws.on('close', () => {
+        room.wsClients?.delete(client);
+        if (role === 'rtc' && !isPub && Number.isInteger(client.slot) && rooms.get(id) === room) {
+          const stillConnected = [...(room.wsClients || [])].some(c => c.role === 'rtc' && c.key === key && !c.ws.closed);
+          if (!stillConnected) {
+            try {
+              rtc(room, id, key, 'POST', { op: 'leave' }, client.slot);
+              pushSlotState(room, id, client.slot);
+              pushRoomStatus(room);
+            } catch {}
+          }
+        }
+      });
+    } catch {
+      try { socket.destroy(); } catch {}
+    }
+  });
   server.requestTimeout = 15000;
   server.headersTimeout = 10000;
-  server.on('close', () => clearInterval(interval));
+  server.on('close', () => { clearInterval(interval); clearInterval(wsPingInterval); });
   return server;
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

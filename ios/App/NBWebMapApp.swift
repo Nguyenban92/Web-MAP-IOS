@@ -107,30 +107,68 @@ final class AppModel: ObservableObject {
 
     private var refreshing = false
     private var statusFailures = 0
-    func refreshStatus() async {
-        guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
-        guard let room = room, let url = URL(string: "\(server)/api/rooms/\(room.id)/status") else { return }
-        var req = URLRequest(url: url); req.timeoutInterval = 5
+    private var statusWSTask: URLSessionWebSocketTask?
+    private var statusWSConnected = false
+    private var lastStatusWSAttempt = Date.distantPast
+
+    func connectStatusWS() {
+        guard let room = room, statusWSTask == nil else { return }
+        guard var comp = URLComponents(string: "\(server)/ws/rooms/\(room.id)") else { return }
+        if comp.scheme == "https" { comp.scheme = "wss" }
+        else if comp.scheme == "http" { comp.scheme = "ws" }
+        comp.queryItems = [URLQueryItem(name: "role", value: "status")]
+        guard let url = comp.url else { return }
+        lastStatusWSAttempt = Date()
+        var req = URLRequest(url: url)
         req.setValue("Bearer \(room.publishToken)", forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await URLSession.shared.data(for: req) else {
-            statusFailures += 1
-            if statusFailures >= 3 {
-                isPublisherLive = false
-                status = "Đang kết nối lại máy chủ..."
+        let task = URLSession.shared.webSocketTask(with: req)
+        statusWSTask = task
+        statusWSConnected = true
+        task.resume()
+        receiveStatusWS(task, roomID: room.id)
+    }
+
+    func disconnectStatusWS() {
+        statusWSConnected = false
+        statusWSTask?.cancel(with: .normalClosure, reason: nil)
+        statusWSTask = nil
+    }
+
+    private func receiveStatusWS(_ task: URLSessionWebSocketTask, roomID: String) {
+        task.receive { [weak self, weak task] result in
+            Task { @MainActor [weak self, weak task] in
+                guard let self = self, let task = task, self.statusWSTask === task, self.room?.id == roomID else { return }
+                switch result {
+                case .failure:
+                    self.statusWSConnected = false
+                    self.statusWSTask = nil
+                    task.cancel(with: .goingAway, reason: nil)
+                case .success(let message):
+                    var text: String?
+                    if case .string(let s) = message { text = s }
+                    else if case .data(let d) = message { text = String(data: d, encoding: .utf8) }
+                    if let text = text, let raw = text.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                       let type = obj["type"] as? String {
+                        if type == "status", let payload = obj["data"] as? [String: Any] {
+                            self.applyStatusPayload(payload)
+                        } else if type == "closed" {
+                            self.isPublisherLive = false
+                            self.viewersCount = 0
+                            self.viewerNames = []
+                            self.announcedViewerKeys.removeAll()
+                            self.status = "Phòng đã hết hạn • Bấm DỪNG PHÁT rồi tạo lại"
+                            self.disconnectStatusWS()
+                            return
+                        }
+                    }
+                    self.receiveStatusWS(task, roomID: roomID)
+                }
             }
-            return
         }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 404 || code == 401 {
-            isPublisherLive = false
-            viewersCount = 0
-            viewerNames = []
-            announcedViewerKeys.removeAll()
-            status = "Phòng đã hết hạn • Bấm DỪNG PHÁT rồi tạo lại"
-            return
-        }
-        guard code == 200,
-              let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+    }
+
+    private func applyStatusPayload(_ v: [String: Any]) {
         statusFailures = 0
         let viewers = v["viewers"] as? Int ?? 0, live = v["liveViewers"] as? Int ?? 0
         let pubOnline = v["publisherOnline"] as? Bool ?? false
@@ -166,6 +204,42 @@ final class AppModel: ObservableObject {
         } else {
             status = viewers > 0 ? "Chờ máy phát • Có \(viewers)/\(maxV) người xem" : "Chờ tín hiệu máy phát"
         }
+    }
+
+    func refreshStatus() async {
+        guard let room = room else {
+            disconnectStatusWS()
+            return
+        }
+        if statusWSTask == nil && Date().timeIntervalSince(lastStatusWSAttempt) >= 5 {
+            connectStatusWS()
+        }
+        // When WebSocket is connected, server pushes every status change instantaneously (zero HTTP poll)
+        if statusWSConnected { return }
+        guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
+        guard let url = URL(string: "\(server)/api/rooms/\(room.id)/status") else { return }
+        var req = URLRequest(url: url); req.timeoutInterval = 5
+        req.setValue("Bearer \(room.publishToken)", forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await URLSession.shared.data(for: req) else {
+            statusFailures += 1
+            if statusFailures >= 3 {
+                isPublisherLive = false
+                status = "Đang kết nối lại máy chủ..."
+            }
+            return
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 404 || code == 401 {
+            isPublisherLive = false
+            viewersCount = 0
+            viewerNames = []
+            announcedViewerKeys.removeAll()
+            status = "Phòng đã hết hạn • Bấm DỪNG PHÁT rồi tạo lại"
+            return
+        }
+        guard code == 200,
+              let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        applyStatusPayload(v)
     }
 
     func save() throws {
@@ -251,12 +325,14 @@ final class AppModel: ObservableObject {
             let config = BroadcastConfig(server: server, room: createdRoom, crop: crop, fps: fps, quality: quality, enabled: true)
             try? SharedStore.save(config)
             message = ""
+            connectStatusWS()
         } catch { message = error.localizedDescription }
     }
 
     func closeRoom() async {
         guard let r = room else { return }
         working = true; defer { working = false }
+        disconnectStatusWS()
         if var c = SharedStore.read() { c.enabled = false; try? SharedStore.save(c) }
         do {
             guard let url = URL(string: "\(server)/api/rooms/\(r.id)") else { throw failure("Địa chỉ không hợp lệ") }

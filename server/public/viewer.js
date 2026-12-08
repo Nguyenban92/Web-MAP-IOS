@@ -25,6 +25,7 @@ let signalQueue = [], sending = false, hasJoined = false;
 let reconnecting = false, connectingSince = 0;
 let mySlot = -1;
 let myViewerName = '';
+let ws = null, wsLastPing = 0, wsLastAttempt = 0;
 try { myViewerName = localStorage.getItem('aov_viewer_name') || ''; } catch {}
 
 const message = text => {
@@ -85,9 +86,21 @@ function clearPeer(keepLastFrame = false) {
   connectingSince = 0;
 }
 
+function closeWS() {
+  if (ws) {
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    try { ws.close(); } catch {}
+    ws = null;
+  }
+}
+
 function stop() {
   active = false;
   generation++;
+  closeWS();
   clearPeer();
   $('join').hidden = false;
   if ($('viewerHUD')) $('viewerHUD').hidden = true;
@@ -114,6 +127,12 @@ async function flush() {
 }
 
 function send(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify({ ...payload, epoch }));
+      return;
+    } catch {}
+  }
   if (signalQueue.length < 100) signalQueue.push({ ...payload, epoch });
   flush();
 }
@@ -395,7 +414,56 @@ async function connectWithPassword(pwd = '', customName = '') {
     $('join').hidden = true;
     if ($('viewerHUD')) $('viewerHUD').hidden = false;
 
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    function openWS() {
+      if (!active || g !== generation || ws) return;
+      wsLastAttempt = Date.now();
+      try {
+        const sock = new WebSocket(`${proto}//${location.host}/ws/rooms/${p[0]}?role=rtc&token=${encodeURIComponent(grant)}`);
+        ws = sock;
+        sock.onopen = () => {
+          if (ws !== sock || g !== generation) { sock.close(); return; }
+          wsLastPing = Date.now();
+          sock.send(JSON.stringify({ op: 'join', name: myViewerName }));
+        };
+        sock.onmessage = async ev => {
+          if (ws !== sock || g !== generation) return;
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          if (msg.type === 'pong') { lastServer = Date.now(); return; }
+          if (msg.type === 'closed') {
+            stop();
+            badge('PHÒNG ĐÓNG');
+            message('Phòng đã đóng.');
+            return;
+          }
+          if (msg.type === 'state' && msg.data) {
+            lastServer = Date.now();
+            if (typeof msg.data.slot === 'number') mySlot = msg.data.slot;
+            await apply(msg.data, g);
+            updateStatusDisplay(msg.data);
+            updateViewerHUD(msg.data);
+          }
+        };
+        sock.onclose = () => { if (ws === sock) ws = null; };
+        sock.onerror = () => { if (ws === sock) { try { sock.close(); } catch {} ws = null; } };
+      } catch {
+        ws = null;
+      }
+    }
+    openWS();
+
     while (active && g === generation) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        if (Date.now() - wsLastPing >= 10000) {
+          wsLastPing = Date.now();
+          try { ws.send(JSON.stringify({ op: 'ping' })); } catch {}
+        }
+        await metrics().catch(() => {});
+        await sleep(2000);
+        continue;
+      }
+      if (!ws && Date.now() - wsLastAttempt >= 8000) openWS();
       try {
         const s = await api('rtc');
         if (g !== generation) break;
@@ -435,7 +503,7 @@ async function connectWithPassword(pwd = '', customName = '') {
         message('Mất kết nối máy chủ.');
         break;
       }
-      await sleep(1000);
+      await sleep(2000);
     }
   } catch (error) {
     if (error.status === 403) {
