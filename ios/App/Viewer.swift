@@ -34,33 +34,47 @@ final class PiPFrameSink:NSObject,RTCVideoRenderer {
     var onFrame:((CVPixelBuffer)->Void)?
     private let lock=NSLock()
     private var pending=false
+    private var pool:CVPixelBufferPool?
+    private var poolW=0
+    private var poolH=0
     func setSize(_ size:CGSize){}
     func renderFrame(_ frame:RTCVideoFrame?) {
         guard let frame=frame else{return}
         lock.lock();if pending{lock.unlock();return};pending=true;lock.unlock()
-        guard let pixel=Self.pixel(frame.buffer) else{lock.lock();pending=false;lock.unlock();return}
+        guard let pixel=self.pixel(frame.buffer) else{lock.lock();pending=false;lock.unlock();return}
         DispatchQueue.main.async { [weak self] in
             guard let self=self else{return}
             self.onFrame?(pixel)
             self.lock.lock();self.pending=false;self.lock.unlock()
         }
     }
-    private static func pixel(_ buffer:RTCVideoFrameBuffer)->CVPixelBuffer? {
+    private func pixel(_ buffer:RTCVideoFrameBuffer)->CVPixelBuffer? {
         if let native=buffer as? RTCCVPixelBuffer {return native.pixelBuffer}
-        // VP8 fallback, or a decoder providing I420: copy Y and interleave U/V into NV12.
+        // VP8/I420 fallback: reuse CVPixelBufferPool to avoid per-frame allocations
         let yuv=buffer.toI420(),w=Int(buffer.width),h=Int(buffer.height)
         guard w>0,h>0,w<=1920,h<=1920 else{return nil}
+        if pool==nil || w != poolW || h != poolH {
+            pool=nil; poolW=w; poolH=h
+            let attrs:[String:Any]=[
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            CVPixelBufferPoolCreate(kCFAllocatorDefault,nil,attrs as CFDictionary,&pool)
+        }
+        guard let pool=pool else{return nil}
         var pixel:CVPixelBuffer?
-        let attrs=[kCVPixelBufferIOSurfacePropertiesKey as String:[:]] as CFDictionary
-        guard CVPixelBufferCreate(kCFAllocatorDefault,w,h,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,attrs,&pixel)==kCVReturnSuccess,let pixel=pixel else{return nil}
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault,pool,&pixel)==kCVReturnSuccess,let pixel=pixel else{return nil}
         CVPixelBufferLockBaseAddress(pixel,[]);defer{CVPixelBufferUnlockBaseAddress(pixel,[])}
         guard let y=CVPixelBufferGetBaseAddressOfPlane(pixel,0),let uv=CVPixelBufferGetBaseAddressOfPlane(pixel,1) else{return nil}
         let sy=CVPixelBufferGetBytesPerRowOfPlane(pixel,0),suv=CVPixelBufferGetBytesPerRowOfPlane(pixel,1)
         for row in 0..<h {memcpy(y.advanced(by:row*sy),yuv.dataY.advanced(by:row*Int(yuv.strideY)),w)}
+        let chromaW=Int(yuv.chromaWidth)
         for row in 0..<Int(yuv.chromaHeight) {
             let dest=uv.advanced(by:row*suv).assumingMemoryBound(to:UInt8.self)
             let u=yuv.dataU.advanced(by:row*Int(yuv.strideU)),v=yuv.dataV.advanced(by:row*Int(yuv.strideV))
-            for col in 0..<Int(yuv.chromaWidth) {dest[col*2]=u[col];dest[col*2+1]=v[col]}
+            for col in 0..<chromaW {dest[col*2]=u[col];dest[col*2+1]=v[col]}
         }
         return pixel
     }
@@ -83,6 +97,9 @@ final class ViewerEngine:NSObject,ObservableObject,AVPictureInPictureControllerD
     private var connectionID=UUID()
     private var lastFrame=Date.distantPast
     private var lastPixelBuffer:CVPixelBuffer?
+    private var appInBackground=false
+    private var bgObserver:NSObjectProtocol?
+    private var fgObserver:NSObjectProtocol?
     private var timer:Timer?
     private var leaveURL:URL?
     private var accessToken=""
@@ -105,6 +122,21 @@ final class ViewerEngine:NSObject,ObservableObject,AVPictureInPictureControllerD
             self.lastPixelBuffer = pixel
             self.enqueue(pixel);self.lastFrame=Date();self.hasFrame=true
         }
+        bgObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.appInBackground = true }
+        }
+        fgObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.appInBackground = false
+                if self.surface.display.status == .failed { Self.recoverLayer(self.surface.display) }
+                if let last = self.lastPixelBuffer, self.connected { self.enqueue(last, forceAll: true) }
+            }
+        }
+    }
+    deinit {
+        if let o = bgObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = fgObserver { NotificationCenter.default.removeObserver(o) }
     }
     private static func configureTimebase(_ layer:AVSampleBufferDisplayLayer) {
         var timebase:CMTimebase?
@@ -180,11 +212,15 @@ final class ViewerEngine:NSObject,ObservableObject,AVPictureInPictureControllerD
                 self.track?.remove(self.sink);self.track=track;track.add(self.sink)
             } }
             peer=p;p.start()
-            timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){ [weak self] _ in
+            timer=Timer.scheduledTimer(withTimeInterval:2,repeats:true){ [weak self] _ in
                 guard let self=self,self.connected else{return}
-                // 15s without a frame: freeze last-good frame or show black.
-                // 3s was far too aggressive for mobile network jitter.
-                if Date().timeIntervalSince(self.lastFrame)>15 {self.blank()}
+                let gap = Date().timeIntervalSince(self.lastFrame)
+                if gap > 2.5, let last = self.lastPixelBuffer {
+                    // Keep display layer alive with frozen last good frame during brief network jitter
+                    self.enqueue(last)
+                } else if gap > 15 && self.lastPixelBuffer == nil {
+                    self.blank()
+                }
             }
         }catch{if attempt==connectionID{message=error.localizedDescription}}
     }
@@ -196,34 +232,45 @@ final class ViewerEngine:NSObject,ObservableObject,AVPictureInPictureControllerD
         peer?.rename(trimmed)
         message = "Đã đổi tên: \(trimmed)"
     }
-    private func enqueue(_ pixel:CVPixelBuffer) {
+    private func enqueue(_ pixel:CVPixelBuffer, forceAll:Bool=false) {
         var format:CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:pixel,formatDescriptionOut:&format)==noErr,let format=format else{return}
         var timing=CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:CMClockGetTime(CMClockGetHostTimeClock()),decodeTimeStamp:.invalid)
         var sample:CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:pixel,formatDescription:format,sampleTiming:&timing,sampleBufferOut:&sample)==noErr,let sample=sample else{return}
-        for display in [surface.display,pipViewController.videoSurface.display] {
-            // If layer entered failed state, do a full timebase reset to unblock it
+        // DisplayImmediately prevents AVSampleBufferDisplayLayer from dropping frames or turning black on PTS drift
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary], let first = attachments.first {
+            first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
+        }
+        let targets:[AVSampleBufferDisplayLayer]
+        if forceAll {
+            targets = [surface.display, pipViewController.videoSurface.display]
+        } else if pipActive && appInBackground {
+            targets = [pipViewController.videoSurface.display]
+        } else if !pipActive {
+            targets = [surface.display]
+        } else {
+            targets = [surface.display, pipViewController.videoSurface.display]
+        }
+        for display in targets {
             if display.status == .failed { Self.recoverLayer(display) }
-            if display.isReadyForMoreMediaData{display.enqueue(sample)}
+            if display.isReadyForMoreMediaData { display.enqueue(sample) }
         }
     }
-    // Called when stream is silent for too long: freeze the last good frame if available,
-    // or fall back to a black frame. This prevents jarring black flashes during jitter.
+    // Called when disconnected or no frame has ever arrived: reset layers to black placeholder.
     private func blank() {
         hasFrame=false
-        // If we have a saved last-good frame, freeze it (don't go black during jitter)
-        if let last=lastPixelBuffer { enqueue(last); return }
-        // No saved frame: draw a black placeholder and reset layers
+        if let last=lastPixelBuffer { enqueue(last, forceAll: true); return }
         surface.display.flushAndRemoveImage()
         pipViewController.videoSurface.display.flushAndRemoveImage()
         var buffer:CVPixelBuffer?
         guard CVPixelBufferCreate(kCFAllocatorDefault,240,240,kCVPixelFormatType_32BGRA,[kCVPixelBufferIOSurfacePropertiesKey as String:[:]] as CFDictionary,&buffer)==kCVReturnSuccess,let buffer=buffer else{return}
-        imageContext.render(CIImage(color:.black).cropped(to:CGRect(x:0,y:0,width:240,height:240)),to:buffer);enqueue(buffer)
+        imageContext.render(CIImage(color:.black).cropped(to:CGRect(x:0,y:0,width:240,height:240)),to:buffer);enqueue(buffer, forceAll: true)
     }
     func startPiP() {
         guard hasFrame,let pip=pip else{message="Đợi có hình trước khi bật PiP.";return}
         guard pip.isPictureInPicturePossible else{message="iOS chưa sẵn sàng PiP. Đợi có hình rồi thử lại.";return}
+        if let last = lastPixelBuffer { enqueue(last, forceAll: true) }
         pip.startPictureInPicture()
     }
     func stop() {
@@ -238,8 +285,14 @@ final class ViewerEngine:NSObject,ObservableObject,AVPictureInPictureControllerD
         try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
     }
     func pictureInPictureController(_ pictureInPictureController:AVPictureInPictureController,failedToStartPictureInPictureWithError error:Error){message="PiP: "+error.localizedDescription}
-    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController:AVPictureInPictureController){pipActive=true}
-    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController:AVPictureInPictureController){pipActive=false}
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController:AVPictureInPictureController){
+        pipActive=true
+        if let last = lastPixelBuffer { enqueue(last, forceAll: true) }
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController:AVPictureInPictureController){
+        pipActive=false
+        if let last = lastPixelBuffer, connected { enqueue(last, forceAll: true) }
+    }
     func pictureInPictureController(_ pictureInPictureController:AVPictureInPictureController,restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler:@escaping(Bool)->Void){completionHandler(true)}
 }
 struct ViewerView:View {

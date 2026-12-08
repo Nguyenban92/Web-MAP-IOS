@@ -31,7 +31,7 @@ final class AppModel: ObservableObject {
     @Published var crop = Crop(x: 0.055, y: 0.002, width: 0.144, height: 0.311, referenceAspect: 2.165, rotate180: true, version: 3)
     @Published var screenshot: UIImage?
     @Published var room: Room?
-    @Published var fps: Double = 30
+    @Published var fps: Double = 15
     @Published var quality: Double = 0.7
     @Published var message = ""
     @Published var working = false
@@ -106,14 +106,32 @@ final class AppModel: ObservableObject {
     }
 
     private var refreshing = false
+    private var statusFailures = 0
     func refreshStatus() async {
         guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
         guard let room = room, let url = URL(string: "\(server)/api/rooms/\(room.id)/status") else { return }
-        var req = URLRequest(url: url); req.timeoutInterval = 3
+        var req = URLRequest(url: url); req.timeoutInterval = 5
         req.setValue("Bearer \(room.publishToken)", forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await URLSession.shared.data(for: req),
-              (response as? HTTPURLResponse)?.statusCode == 200,
+        guard let (data, response) = try? await URLSession.shared.data(for: req) else {
+            statusFailures += 1
+            if statusFailures >= 3 {
+                isPublisherLive = false
+                status = "Đang kết nối lại máy chủ..."
+            }
+            return
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 404 || code == 401 {
+            isPublisherLive = false
+            viewersCount = 0
+            viewerNames = []
+            announcedViewerKeys.removeAll()
+            status = "Phòng đã hết hạn • Bấm DỪNG PHÁT rồi tạo lại"
+            return
+        }
+        guard code == 200,
               let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        statusFailures = 0
         let viewers = v["viewers"] as? Int ?? 0, live = v["liveViewers"] as? Int ?? 0
         let pubOnline = v["publisherOnline"] as? Bool ?? false
         let maxV = v["maxViewers"] as? Int ?? 6
@@ -283,7 +301,7 @@ struct ContentView: View {
     @State private var photo: PhotosPickerItem?
     @State private var showQR = false
     @State private var showCropAdjustment = false
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     
     var body: some View {
         NavigationStack {
@@ -513,9 +531,9 @@ struct ContentView: View {
                             }
                             
                             // Nút Bật phát ReplayKit trực tiếp
-                            BroadcastButtonRow()
+                            BroadcastButtonRow(isLive: model.isPublisherLive)
                                 .frame(height: 54)
-                                .shadow(color: Color.blue.opacity(0.3), radius: 6, y: 3)
+                                .shadow(color: (model.isPublisherLive ? Color.green : Color.blue).opacity(0.3), radius: 6, y: 3)
                             
                             // Hàng 2 nút điều khiển cân đối
                             HStack(spacing: 10) {
@@ -717,6 +735,20 @@ final class BroadcastButtonRowView: UIView {
         addSubview(picker)
     }
 
+    func setLive(_ isLive: Bool) {
+        if isLive {
+            backgroundColor = UIColor(red: 0.08, green: 0.45, blue: 0.24, alpha: 1.0)
+            iconView.tintColor = UIColor(red: 0.30, green: 1.0, blue: 0.55, alpha: 1.0)
+            titleLabel.text = "ĐANG PHÁT RADAR"
+            subLabel.text = "Đang truyền map • Chạm để tắt phát sóng"
+        } else {
+            backgroundColor = UIColor(red: 0.12, green: 0.28, blue: 0.82, alpha: 1.0)
+            iconView.tintColor = UIColor(red: 1.0, green: 0.28, blue: 0.35, alpha: 1.0)
+            titleLabel.text = "BẬT PHÁT RADAR"
+            subLabel.text = "Chạm để kích hoạt phát sóng"
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         picker.frame = bounds
@@ -730,10 +762,15 @@ final class BroadcastButtonRowView: UIView {
 }
 
 struct BroadcastButtonRow: UIViewRepresentable {
+    var isLive: Bool = false
     func makeUIView(context: Context) -> BroadcastButtonRowView {
-        BroadcastButtonRowView()
+        let view = BroadcastButtonRowView()
+        view.setLive(isLive)
+        return view
     }
-    func updateUIView(_ uiView: BroadcastButtonRowView, context: Context) {}
+    func updateUIView(_ uiView: BroadcastButtonRowView, context: Context) {
+        uiView.setLive(isLive)
+    }
 }
 
 struct BigBroadcastButton: UIViewRepresentable {

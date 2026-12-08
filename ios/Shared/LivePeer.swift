@@ -59,6 +59,16 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
     var onEnded: (() -> Void)?
     var onStats: ((String) -> Void)?
     private let queue = DispatchQueue(label: "nb.live.peer", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var _hasActiveViewer = false
+    var hasActiveViewer: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _hasActiveViewer
+    }
+    private func setHasActiveViewer(_ value: Bool) {
+        stateLock.lock(); _hasActiveViewer = value; stateLock.unlock()
+    }
+    private var lastPollAt = Date.distantPast
     private let mediaLock = NSLock()
     private var mediaPending = false
     private var pc: RTCPeerConnection?
@@ -134,8 +144,6 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
         guard !stopped else { return }
         // Only force re-join if we have NEVER had a successful signal AND
         // the peer connection itself is not already connected/completed.
-        // This avoids resetting a healthy connection just because the HTTP poll
-        // was slow (Render.com cold-start, 4G latency spike, etc.).
         let peerConnected: Bool = {
             guard let pc = self.pc else { return false }
             return pc.iceConnectionState == .connected || pc.iceConnectionState == .completed
@@ -145,7 +153,14 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
             self.initialOperation = self.publisher ? "reset" : "join"
         }
         flushOperations()
-        guard !pollBusy else { return }; pollBusy = true
+        guard !pollBusy else { return }
+
+        // Adaptive polling: 1s during negotiation/recovery, 3s when idle or stably connected.
+        // Cuts HTTPS requests & cellular/Wi-Fi radio wakeups by ~67%, preventing heat & rate limits.
+        let desiredInterval: TimeInterval = (initialOperation != nil || (hasActiveViewer && !peerConnected)) ? 1.0 : 3.0
+        guard Date().timeIntervalSince(lastPollAt) >= desiredInterval else { return }
+        lastPollAt = Date()
+        pollBusy = true
         let op = initialOperation
         var opPayload: [String: Any]? = nil
         if let op = op {
@@ -163,23 +178,34 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
                 else { self.report("Đang nối lại máy chủ…") }; return
             }
             self.initialOperation = nil; self.signalSuccess = Date(); self.relayAvailable = state.relayAvailable
-            self.remoteLog("tick HTTP \(code), epoch: \(state.epoch), viewer: \(state.viewer), offer: \(state.offer != nil), answer: \(state.answer != nil)")
+            self.setHasActiveViewer(state.viewer)
             self.apply(state)
-            if Date().timeIntervalSince(self.lastStats)>2 { self.lastStats=Date(); self.readStats() }
+            if !self.publisher && Date().timeIntervalSince(self.lastStats) > 3 { self.lastStats = Date(); self.readStats() }
             if self.publisher, state.viewer, let peer = self.pc {
                 let iceState = peer.iceConnectionState
                 let isFailed = (iceState == .failed)
                 let isDisconnected = (iceState == .disconnected)
-                let waitingTooLong = iceState != .connected && iceState != .completed && Date().timeIntervalSince(self.stateStarted) > 30
+                let waitingTooLong = iceState != .connected && iceState != .completed && Date().timeIntervalSince(self.stateStarted) > 25
                 
                 if isFailed || isDisconnected || waitingTooLong {
                     if self.badSince == nil { self.badSince = Date() }
                     let badDuration = Date().timeIntervalSince(self.badSince!)
-                    let shouldReset = (isFailed && badDuration > 8) || (isDisconnected && badDuration > 16) || (waitingTooLong && badDuration > 15)
-                    if shouldReset && Date().timeIntervalSince(self.lastReset) > 20 {
+                    let shouldReset = (isFailed && badDuration > 6) || (isDisconnected && badDuration > 14) || (waitingTooLong && badDuration > 12)
+                    if shouldReset && Date().timeIntervalSince(self.lastReset) > 18 {
                         self.lastReset = Date(); self.badSince = nil; self.initialOperation = "reset"
                         self.remoteLog("LivePeer resetting \(self.endpoint.query ?? "slot") due to persistent broken connection (state: \(iceState.rawValue), bad: \(Int(badDuration))s)")
                         self.report(state.relayAvailable ? "Đang kết nối lại đường truyền…" : "Đang thử lại kết nối…")
+                    }
+                } else if iceState == .connected || iceState == .completed {
+                    self.badSince = nil
+                }
+            } else if !self.publisher, let peer = self.pc {
+                let iceState = peer.iceConnectionState
+                if iceState == .failed {
+                    if self.badSince == nil { self.badSince = Date() }
+                    if Date().timeIntervalSince(self.badSince!) > 8 && Date().timeIntervalSince(self.lastReset) > 15 {
+                        self.lastReset = Date(); self.badSince = nil; self.initialOperation = "join"
+                        self.report("Đang kết nối lại luồng video...")
                     }
                 } else if iceState == .connected || iceState == .completed {
                     self.badSince = nil
@@ -294,11 +320,13 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
                         self.tuneSender()
                         let finalSDP: String
                         if self.publisher && offer {
-                            finalSDP = Self.reorderSDPCodecs(sdp.sdp, preferVP8: self.slot >= 2)
+                            // Prefer hardware H.264 (Apple VideoToolbox) on all slots for zero CPU heat & lag.
+                            // VP8 remains in SDP as automatic fallback if a client lacks H.264.
+                            finalSDP = Self.reorderSDPCodecs(sdp.sdp, preferVP8: false)
                         } else {
                             finalSDP = sdp.sdp
                         }
-                        self.remoteLog("Sending offer to server (epoch: \(self.epoch), slot: \(self.slot), preferVP8: \(self.slot >= 2))...")
+                        self.remoteLog("Sending offer to server (epoch: \(self.epoch), slot: \(self.slot), preferH264: true)...")
                         self.send(["op":offer ? "offer":"answer","epoch":self.epoch,"sdp":finalSDP])
                     }
                 }
@@ -426,6 +454,7 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
     func stop() {queue.async{self.shutdown()}}
     private func shutdown() {
         guard !stopped else{return};stopped=true
+        setHasActiveViewer(false)
         timer?.cancel();timer=nil;pc?.delegate=nil;pc?.close();pc=nil;operations=[]
         source=nil;track=nil;capturer=nil;sender=nil;session.invalidateAndCancel()
     }

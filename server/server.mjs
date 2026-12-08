@@ -291,9 +291,10 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
         const slots=room.rtcSlots||[];
         const activeSlots=slots.filter(x=>x.viewer&&now()-x.viewerAt<25000);
         const viewers=activeSlots.length;
-        const live=slots.filter(x=>x.answer&&now()-x.publisherAt<15000).length;
+        const pubOnline=slots.some(x=>x.publisherAt&&now()-x.publisherAt<15000)||(room.lastFrame>0&&now()-room.lastFrame<15000);
+        const live=activeSlots.filter(x=>x.answer&&now()-x.publisherAt<15000).length;
         const viewerList=activeSlots.map(x=>({slot:slots.indexOf(x),name:x.viewerName||('Đồng đội '+(slots.indexOf(x)+1))}));
-        send(200, { paired: !!room.paired, live: live>0, viewer: viewers>0, viewers, liveViewers:live, maxViewers:6, viewerList, publisherOnline:slots.some(x=>x.publisherAt&&now()-x.publisherAt<15000) }); return;
+        send(200, { paired: !!room.paired, live: live>0, viewer: viewers>0, viewers, liveViewers:live, maxViewers:6, viewerList, publisherOnline:pubOnline }); return;
       }
       if (action === 'pair' && req.method === 'POST') {
         if (!same(bearer(req), room.publishToken)) throw fail(401, 'Unauthorized');
