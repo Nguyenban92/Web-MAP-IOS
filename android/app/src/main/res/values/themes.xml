@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.NBWebMap" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">#040911</item>
+        <item name="android:navigationBarColor">#040911</item>
+    </style>
+</resources>
