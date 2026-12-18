@@ -41,7 +41,10 @@ jobs:
           gradle-version: '8.9'
       - name: Build Android APK
         working-directory: android
-        run: gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee ../build-apk.log
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee ../build-apk.log
       - name: Package and validate APK
         shell: bash
         run: |

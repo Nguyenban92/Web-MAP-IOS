@@ -97,6 +97,7 @@ fun HostScreen(
     val isBroadcasting by ScreenBroadcastService.isBroadcasting.collectAsState()
     var showQR by remember { mutableStateOf(false) }
     var showCropAdjustment by remember { mutableStateOf(false) }
+    val currentRoom = vm.room
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) vm.loadScreenshot(uri)
@@ -110,11 +111,10 @@ fun HostScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         StudioHeader(
-            statusText = if (vm.room != null) "Đang mở" else "Sẵn sàng",
-            active = vm.room != null
+            statusText = if (currentRoom != null) "Đang mở" else "Sẵn sàng",
+            active = currentRoom != null
         )
 
-        val currentRoom = vm.room
         if (currentRoom == null) {
             StudioCard(accent = StudioColors.Gold) {
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
