@@ -89,6 +89,7 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
     private var timer: DispatchSourceTimer?
     private var stopped = false
     private var epoch = -1
+    private var lastState: SignalState?
     private var remoteReady = false
     private var negotiating = false
     private var candidateIndex = 0
@@ -376,22 +377,31 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
             if code==200 {self.flushOperations()}
         }
     }
+    private func drainCandidates(from state: SignalState, peer: RTCPeerConnection) {
+        guard remoteReady, state.epoch == epoch else { return }
+        while candidateIndex < state.candidates.count {
+            let c = state.candidates[candidateIndex]; candidateIndex += 1
+            peer.add(RTCIceCandidate(sdp: c.sdp, sdpMLineIndex: c.sdpMLineIndex, sdpMid: c.sdpMid)) { _ in }
+        }
+    }
     private func apply(_ state: SignalState) {
         if state.epoch != epoch {
             pc?.delegate=nil;pc?.close();pc=nil;source=nil;capturer=nil;track=nil;sender=nil
-            epoch=state.epoch;remoteReady=false;negotiating=false;candidateIndex=0;operations=[]
+            epoch=state.epoch;lastState=nil;remoteReady=false;negotiating=false;candidateIndex=0;operations=[]
             stateStarted=Date()
             if state.viewer { buildPeer(state.iceServers) }
         } else if state.viewer && pc == nil {
             buildPeer(state.iceServers)
         }
+        lastState = state
         guard state.viewer else { report("Đã ghép nối • Chờ người xem mở link");return }
         guard let pc=pc else {return}
         if publisher {
             if state.offer == nil && !negotiating {
                 if let sdp = pc.localDescription?.sdp {
+                    let finalSDP = Self.reorderSDPCodecs(sdp, preferVP8: false)
                     remoteLog("Resending local offer to server (epoch \(self.epoch))...")
-                    self.send(["op": "offer", "epoch": self.epoch, "sdp": sdp])
+                    self.send(["op": "offer", "epoch": self.epoch, "sdp": finalSDP])
                 } else {
                     remoteLog("Generating new local offer (epoch \(self.epoch))...")
                     makeLocalDescription(offer: true, peer: pc)
@@ -404,12 +414,7 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
         } else if let offer = state.offer, !remoteReady, !negotiating {
             setRemote(offer, type: .offer, peer: pc)
         }
-        if remoteReady {
-            while candidateIndex<state.candidates.count {
-                let c=state.candidates[candidateIndex];candidateIndex+=1
-                pc.add(RTCIceCandidate(sdp:c.sdp,sdpMLineIndex:c.sdpMLineIndex,sdpMid:c.sdpMid)) { _ in }
-            }
-        }
+        drainCandidates(from: state, peer: pc)
     }
     private func buildPeer(_ entries: [ICEEntry]) {
         let config=RTCConfiguration();config.sdpSemantics = .unifiedPlan
@@ -489,6 +494,9 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
                 }
                 self.remoteReady=true
                 self.remoteLog("Remote description accepted (slot: \(self.slot))!")
+                if let latest = self.lastState {
+                    self.drainCandidates(from: latest, peer: peer)
+                }
                 if !self.publisher {
                     if let track=peer.receivers.compactMap({$0.track as? RTCVideoTrack}).first {self.onTrack?(track)}
                     self.makeLocalDescription(offer:false,peer:peer)

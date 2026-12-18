@@ -26,6 +26,8 @@ let reconnecting = false, connectingSince = 0;
 let mySlot = -1;
 let myViewerName = '';
 let ws = null, wsLastPing = 0, wsLastAttempt = 0;
+let latestState = null, applyChain = Promise.resolve();
+const isAndroid = /Android/i.test(navigator.userAgent || '');
 try { myViewerName = localStorage.getItem('aov_viewer_name') || ''; } catch {}
 
 const message = text => {
@@ -130,11 +132,55 @@ function send(payload) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     try {
       ws.send(JSON.stringify({ ...payload, epoch }));
-      return;
+      return true;
     } catch {}
   }
   if (signalQueue.length < 100) signalQueue.push({ ...payload, epoch });
   flush();
+  return false;
+}
+
+function reorderOfferForAndroid(sdp) {
+  if (!isAndroid || typeof sdp !== 'string') return sdp;
+  const lines = sdp.split(/\r?\n/);
+  const codecs = {};
+  const apt = {};
+  for (const line of lines) {
+    if (line.startsWith('a=rtpmap:')) {
+      const rest = line.slice(9);
+      const sp = rest.indexOf(' ');
+      if (sp > 0) codecs[rest.slice(0, sp)] = rest.slice(sp + 1).split('/')[0].toUpperCase();
+    } else if (line.startsWith('a=fmtp:')) {
+      const rest = line.slice(7);
+      const sp = rest.indexOf(' ');
+      if (sp > 0) {
+        const pt = rest.slice(0, sp);
+        for (const param of rest.slice(sp + 1).split(';')) {
+          const [k, v] = param.trim().split('=');
+          if (k === 'apt' && v) apt[pt] = v;
+        }
+      }
+    }
+  }
+  const vpPTs = new Set();
+  for (const [pt, name] of Object.entries(codecs)) {
+    if (name === 'VP8' || name === 'VP9') {
+      vpPTs.add(pt);
+      for (const [rtxPT, basePT] of Object.entries(apt)) {
+        if (basePT === pt) vpPTs.add(rtxPT);
+      }
+    }
+  }
+  if (!vpPTs.size) return sdp;
+  const out = lines.filter(Boolean).map(line => {
+    if (!line.startsWith('m=video ')) return line;
+    const parts = line.split(' ');
+    if (parts.length <= 3) return line;
+    const header = parts.slice(0, 3);
+    const pts = parts.slice(3);
+    return [...header, ...pts.filter(pt => vpPTs.has(pt)), ...pts.filter(pt => !vpPTs.has(pt))].join(' ');
+  });
+  return out.join('\r\n') + '\r\n';
 }
 
 async function triggerAutoReconnect(reason) {
@@ -144,11 +190,23 @@ async function triggerAutoReconnect(reason) {
   message(reason || 'Đang kết nối lại...');
   clearPeer();
   epoch = -1;
-  await sleep(1200);
+  latestState = null;
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ op: 'leave' }));
+    } else {
+      await api('rtc', { op: 'leave' }).catch(() => {});
+    }
+  } catch {}
+  await sleep(1000);
   try {
     if (active) {
-      const res = await api('rtc', { op: 'join', name: myViewerName });
-      if (typeof res?.slot === 'number') mySlot = res.slot;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ op: 'join', name: myViewerName }));
+      } else {
+        const res = await api('rtc', { op: 'join', name: myViewerName });
+        if (typeof res?.slot === 'number') mySlot = res.slot;
+      }
       hasJoined = true;
     }
   } catch {}
@@ -184,6 +242,19 @@ function updateStatusDisplay(state) {
   }
 }
 
+function enqueueApply(state, g) {
+  latestState = state;
+  applyChain = applyChain.then(async () => {
+    if (!active || g !== generation) return;
+    await apply(state, g);
+    updateStatusDisplay(latestState || state);
+    updateViewerHUD(latestState || state);
+  }).catch(err => {
+    console.warn('apply error:', err);
+  });
+  return applyChain;
+}
+
 async function apply(state, g) {
   if (state.epoch !== epoch) {
     clearPeer(true);
@@ -197,9 +268,12 @@ async function apply(state, g) {
     };
     p.ontrack = e => {
       if (peer !== p) return;
-      video.srcObject = new MediaStream([e.track]);
+      video.muted = true;
+      video.playsInline = true;
+      video.autoplay = true;
       video.hidden = false;
       if ($('placeholder')) $('placeholder').hidden = true;
+      video.srcObject = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
       const playPromise = video.play();
       if (playPromise !== undefined) {
         playPromise.catch(() => {
@@ -210,13 +284,14 @@ async function apply(state, g) {
     };
     p.onconnectionstatechange = () => {
       if (peer !== p) return;
-      updateStatusDisplay(state);
+      updateStatusDisplay(latestState || state);
       if (p.connectionState === 'failed') {
         triggerAutoReconnect('Mất kết nối. Đang kết nối lại...');
       }
     };
     p.oniceconnectionstatechange = () => {
       if (peer !== p) return;
+      updateStatusDisplay(latestState || state);
       if (p.iceConnectionState === 'failed') {
         triggerAutoReconnect('Lỗi đường truyền. Đang kết nối lại...');
       }
@@ -225,14 +300,41 @@ async function apply(state, g) {
   const p = peer;
   if (!remoteReady && state.offer) {
     if (!answerSDP) {
-      await p.setRemoteDescription({ type: 'offer', sdp: state.offer });
+      const offerSdp = reorderOfferForAndroid(state.offer);
+      try {
+        await p.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+      } catch {
+        await p.setRemoteDescription({ type: 'offer', sdp: state.offer });
+      }
       if (g !== generation || peer !== p) return;
+      if (isAndroid && typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities) {
+        try {
+          const caps = RTCRtpReceiver.getCapabilities('video');
+          if (caps?.codecs?.length) {
+            const vp = caps.codecs.filter(c => /vp8|vp9|rtx/i.test(c.mimeType));
+            const rest = caps.codecs.filter(c => !/vp8|vp9|rtx/i.test(c.mimeType));
+            if (vp.length) {
+              const ordered = [...vp, ...rest];
+              for (const t of p.getTransceivers()) {
+                if (t.receiver?.track?.kind === 'video' && t.setCodecPreferences) {
+                  t.setCodecPreferences(ordered);
+                }
+              }
+            }
+          }
+        } catch {}
+      }
       const answer = await p.createAnswer();
       await p.setLocalDescription(answer);
       if (g !== generation || peer !== p) return;
       answerSDP = answer.sdp;
     }
-    await api('rtc', { op: 'answer', epoch, sdp: answerSDP });
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ op: 'answer', epoch, sdp: answerSDP }));
+    } else {
+      await api('rtc', { op: 'answer', epoch, sdp: answerSDP });
+    }
+    if (g !== generation || peer !== p) return;
     remoteReady = true;
   }
   if (remoteReady) {
@@ -426,7 +528,7 @@ async function connectWithPassword(pwd = '', customName = '') {
           wsLastPing = Date.now();
           sock.send(JSON.stringify({ op: 'join', name: myViewerName }));
         };
-        sock.onmessage = async ev => {
+        sock.onmessage = ev => {
           if (ws !== sock || g !== generation) return;
           let msg;
           try { msg = JSON.parse(ev.data); } catch { return; }
@@ -437,12 +539,20 @@ async function connectWithPassword(pwd = '', customName = '') {
             message('Phòng đã đóng.');
             return;
           }
+          if (msg.type === 'error') {
+            if (msg.status === 401 || msg.status === 404) {
+              stop();
+              badge('PHÒNG ĐÓNG');
+              message('Phòng đã đóng.');
+            } else if (msg.status === 409) {
+              try { sock.send(JSON.stringify({ op: 'join', name: myViewerName })); } catch {}
+            }
+            return;
+          }
           if (msg.type === 'state' && msg.data) {
             lastServer = Date.now();
             if (typeof msg.data.slot === 'number') mySlot = msg.data.slot;
-            await apply(msg.data, g);
-            updateStatusDisplay(msg.data);
-            updateViewerHUD(msg.data);
+            enqueueApply(msg.data, g);
           }
         };
         sock.onclose = () => { if (ws === sock) ws = null; };
@@ -460,43 +570,50 @@ async function connectWithPassword(pwd = '', customName = '') {
           try { ws.send(JSON.stringify({ op: 'ping' })); } catch {}
         }
         await metrics().catch(() => {});
-        await sleep(2000);
-        continue;
+      } else {
+        if (!ws && Date.now() - wsLastAttempt >= 8000) openWS();
+        try {
+          const s = await api('rtc');
+          if (g !== generation) break;
+          lastServer = Date.now();
+          await enqueueApply(s, g);
+          await flush();
+          await metrics();
+        } catch (error) {
+          if ([401, 404].includes(error.status)) {
+            stop();
+            badge('PHÒNG ĐÓNG');
+            message('Phòng đã đóng.');
+            break;
+          }
+          if (error.status === 409) {
+            const res = await api('rtc', { op: 'join', name: myViewerName }).catch(() => {});
+            if (typeof res?.slot === 'number') mySlot = res.slot;
+          }
+          message('Đang kết nối lại...');
+        }
       }
-      if (!ws && Date.now() - wsLastAttempt >= 8000) openWS();
-      try {
-        const s = await api('rtc');
-        if (g !== generation) break;
-        lastServer = Date.now();
-        await apply(s, g);
-        await flush();
-        await metrics();
-        updateStatusDisplay(s);
-        updateViewerHUD(s);
 
-        // Auto-reconnect if stuck in connecting > 12s without incoming video frames
-        if (s.publisherOnline && peer && (peer.connectionState === 'connecting' || peer.iceConnectionState === 'checking')) {
+      if (!active || g !== generation) break;
+
+      // Run stall/timeout watchdog in BOTH WebSocket and HTTP modes
+      const curState = latestState;
+      if (curState?.publisherOnline && peer) {
+        const isConnecting = peer.connectionState === 'connecting' || peer.iceConnectionState === 'checking';
+        const isConnectedNoFrames = (peer.connectionState === 'connected' || peer.iceConnectionState === 'connected') && latestFrames <= 0;
+        if (isConnecting || isConnectedNoFrames) {
           if (!connectingSince) connectingSince = Date.now();
           if (Date.now() - connectingSince > 12000 && latestFrames <= 0) {
             connectingSince = 0;
             triggerAutoReconnect('Quá hạn kết nối. Đang kết nối lại...');
           }
-        } else if (peer && (peer.connectionState === 'connected' || peer.iceConnectionState === 'connected')) {
+        } else {
           connectingSince = 0;
         }
-      } catch (error) {
-        if ([401, 404].includes(error.status)) {
-          stop();
-          badge('PHÒNG ĐÓNG');
-          message('Phòng đã đóng.');
-          break;
-        }
-        if (error.status === 409) {
-          const res = await api('rtc', { op: 'join', name: myViewerName }).catch(() => {});
-          if (typeof res?.slot === 'number') mySlot = res.slot;
-        }
-        message('Đang kết nối lại...');
+      } else {
+        connectingSince = 0;
       }
+
       if (Date.now() - lastServer > 30000) {
         stop();
         badge('MẤT MẠNG');
