@@ -86,7 +86,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                                 .toRequestBody("application/json; charset=utf-8".toMediaType())
                         )
                     if (secret.isNotEmpty()) reqBuilder.header("Authorization", "Bearer $secret")
-                    LivePeer.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    LivePeer.longHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         resp.code to (resp.body?.string() ?: "")
                     }
                 }.getOrNull()

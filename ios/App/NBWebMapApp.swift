@@ -72,7 +72,17 @@ final class AppModel: ObservableObject {
             }
             fps = c.fps >= 60 ? 60 : (c.fps >= 30 ? 30 : 15)
             quality = c.quality
+            connectStatusWS()
         }
+        prewarmServer()
+    }
+
+    private func prewarmServer() {
+        let base = server.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base.isEmpty ? "https://magiao-live-map-aov.onrender.com" : base)/health") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 60
+        URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
     }
 
     func resetToCalibratedCrop() {
@@ -309,7 +319,7 @@ final class AppModel: ObservableObject {
             request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
             request.setValue(deviceId, forHTTPHeaderField: "X-Device-ID")
             request.httpBody = try JSONSerialization.data(withJSONObject: bodyDict)
-            request.timeoutInterval = 15
+            request.timeoutInterval = 60
             let (data, response) = try await URLSession.shared.data(for: request)
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard statusCode == 201 else {

@@ -188,7 +188,7 @@ final class ViewerEngine:NSObject,ObservableObject,AVPictureInPictureControllerD
             return
         }
         guard let accessURL=URL(string:"\(origin)/api/rooms/\(roomID)/access") else{message="Lỗi địa chỉ máy chủ.";return}
-        var req=URLRequest(url:accessURL);req.httpMethod="POST";req.timeoutInterval=10
+        var req=URLRequest(url:accessURL);req.httpMethod="POST";req.timeoutInterval=45
         if !secret.isEmpty { req.setValue("Bearer \(secret)",forHTTPHeaderField:"Authorization") }
         req.setValue("application/json",forHTTPHeaderField:"Content-Type")
         req.httpBody=try? JSONSerialization.data(withJSONObject:["password":password]);message="Đang vào phòng \(roomID)..."

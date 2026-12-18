@@ -64,10 +64,21 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
             quality = saved.quality
             connectStatusWS()
         }
+        prewarmServer()
         viewModelScope.launch {
             while (isActive) {
                 refreshStatus()
                 delay(2000L)
+            }
+        }
+    }
+
+    private fun prewarmServer() {
+        val base = server.trim().trimEnd('/').ifBlank { AppConstants.DEFAULT_SERVER }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url("$base/health").get().build()
+                LivePeer.longHttpClient.newCall(req).execute().close()
             }
         }
     }
@@ -116,6 +127,13 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             working = true
+            message = ""
+            val hintJob = launch {
+                delay(2500L)
+                if (working && room == null) {
+                    message = "Đang đánh thức máy chủ, vui lòng chờ (tối đa 30-50s lần đầu)..."
+                }
+            }
             try {
                 val base = server.trim().trimEnd('/').ifBlank { AppConstants.DEFAULT_SERVER }
                 server = base
@@ -136,7 +154,7 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
                         .header("Authorization", "Bearer ${AppConstants.DEFAULT_ADMIN_KEY}")
                         .header("X-Device-ID", deviceId)
                         .build()
-                    LivePeer.httpClient.newCall(req).execute().use { resp ->
+                    LivePeer.longHttpClient.newCall(req).execute().use { resp ->
                         val body = resp.body?.string() ?: ""
                         resp.code to body
                     }
@@ -156,8 +174,14 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
                 message = ""
                 connectStatusWS()
             } catch (t: Throwable) {
-                message = t.localizedMessage ?: "Lỗi kết nối máy chủ."
+                val raw = t.localizedMessage ?: ""
+                message = if (t is java.net.SocketTimeoutException || raw.contains("timeout", ignoreCase = true)) {
+                    "Máy chủ đang khởi động chậm hoặc mạng yếu. Vui lòng bấm TẠO PHÒNG lại."
+                } else {
+                    "Lỗi kết nối máy chủ: ${raw.ifBlank { t.javaClass.simpleName }}"
+                }
             } finally {
+                hintJob.cancel()
                 working = false
             }
         }
