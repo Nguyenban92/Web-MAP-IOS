@@ -62,6 +62,9 @@ test('payload limits, MIME and web headers', async t => {
   assert.equal((await call(p, 'POST', r.publishToken, Buffer.alloc(512*1024+1), 'image/jpeg')).status, 413);
   const page = await call('/'); assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.equal((await call('/health', 'GET')).status, 200);
+  assert.equal((await call('/health', 'HEAD')).status, 200);
+  assert.equal((await call('/', 'HEAD')).status, 200);
   assert.equal((await call('/../server.mjs')).status, 404);
 });
 test('separate publisher keys create isolated active rooms', async t => {

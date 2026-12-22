@@ -150,11 +150,14 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
     res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob: https:; font-src 'self' https: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https:; connect-src 'self' https: wss: ws: stun: turn: turns: *.cloudflare.com *.metered.ca *.google.com; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
-      if (req.method === 'GET' && assets.has(path)) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && assets.has(path)) {
         const [name, type] = assets.get(path); res.setHeader('Content-Type', type);
-        res.end(await readFile(new URL(`public/${name}`, import.meta.url))); return;
+        res.end(req.method === 'HEAD' ? undefined : await readFile(new URL(`public/${name}`, import.meta.url))); return;
       }
-      if (path === '/health' && req.method === 'GET') { send(200, { ok: true }); return; }
+      if (path === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+        if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(); return; }
+        send(200, { ok: true }); return;
+      }
       if (path === '/api/broadcast/log' && req.method === 'POST') {
         let b; try { b = JSON.parse((await body(req, 4096)).toString()); } catch {}
         if (b && typeof b.msg === 'string') {
