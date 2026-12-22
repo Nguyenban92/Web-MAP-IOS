@@ -52,8 +52,8 @@ class LivePeer(
         private var factoryInstance: PeerConnectionFactory? = null
 
         private val sourceLock = Any()
-        private var sharedSource: VideoSource?
-        private var lastTimestampNs: Long = 0L = null
+        private var sharedSource: VideoSource? = null
+        private var lastTimestampNs: Long = 0L
 
         val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -102,10 +102,18 @@ class LivePeer(
 
         fun pushFrame(buffer: VideoFrame.Buffer, rotation: Int, timeNs: Long) {
             val (src, safeNs) = synchronized(sourceLock) {
-                val s = sharedSource ?: return
-                val nextNs = maxOf(timeNs, lastTimestampNs + 1_000_000L)
-                lastTimestampNs = nextNs
-                s to nextNs
+                val s = sharedSource
+                if (s == null) {
+                    null to 0L
+                } else {
+                    val nextNs = maxOf(timeNs, lastTimestampNs + 1_000_000L)
+                    lastTimestampNs = nextNs
+                    s to nextNs
+                }
+            }
+            if (src == null) {
+                buffer.release()
+                return
             }
             val frame = VideoFrame(buffer, rotation, safeNs)
             src.capturerObserver.onFrameCaptured(frame)
