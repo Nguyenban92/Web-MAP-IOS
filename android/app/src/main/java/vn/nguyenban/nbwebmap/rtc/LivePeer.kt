@@ -52,7 +52,8 @@ class LivePeer(
         private var factoryInstance: PeerConnectionFactory? = null
 
         private val sourceLock = Any()
-        private var sharedSource: VideoSource? = null
+        private var sharedSource: VideoSource?
+        private var lastTimestampNs: Long = 0L = null
 
         val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -99,15 +100,23 @@ class LivePeer(
             }
         }
 
-        fun pushFrame(frame: VideoFrame) {
-            val src = synchronized(sourceLock) { sharedSource } ?: return
+        fun pushFrame(buffer: VideoFrame.Buffer, rotation: Int, timeNs: Long) {
+            val (src, safeNs) = synchronized(sourceLock) {
+                val s = sharedSource ?: return
+                val nextNs = maxOf(timeNs, lastTimestampNs + 1_000_000L)
+                lastTimestampNs = nextNs
+                s to nextNs
+            }
+            val frame = VideoFrame(buffer, rotation, safeNs)
             src.capturerObserver.onFrameCaptured(frame)
+            frame.release()
         }
 
         fun resetSharedSource() {
             synchronized(sourceLock) {
                 sharedSource?.dispose()
                 sharedSource = null
+                lastTimestampNs = 0L
             }
         }
 
@@ -441,7 +450,7 @@ class LivePeer(
                 lastWsPingMs = now
                 ws?.send(JSONObject().put("op", "ping").toString())
             }
-            if (now - signalSuccessMs > 25_000L) {
+            if (now - signalSuccessMs > 38_000L) {
                 dropWebSocket(ws)
             }
             return
@@ -685,7 +694,8 @@ class LivePeer(
         pc = created
         if (publisher) {
             val src = synchronized(sourceLock) {
-                sharedSource ?: factory.createVideoSource(true).also { sharedSource = it }
+                // Real-time video pacer (isScreencast=false) avoids freezing FPS during keyframe bursts
+                sharedSource ?: factory.createVideoSource(false).also { sharedSource = it }
             }
             val video = factory.createVideoTrack("nb-map-video-$slotValue", src)
             track = video

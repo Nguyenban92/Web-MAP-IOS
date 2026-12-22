@@ -6,16 +6,15 @@ import Metal
 import WebRTC
 
 class SampleHandler: RPBroadcastSampleHandler {
-    // Low-priority Metal CIContext: prevents preempting game GPU frames and skips color-space conversion overhead
+    // Dedicated Metal CIContext without low-priority starvation during heavy 3D game GPU load
     private lazy var context: CIContext = {
         if let device = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: device, options: [
                 .cacheIntermediates: false,
-                .priorityRequestLow: true,
                 .workingColorSpace: NSNull()
             ])
         }
-        return CIContext(options: [.cacheIntermediates: false, .priorityRequestLow: true])
+        return CIContext(options: [.cacheIntermediates: false])
     }()
     private let lock = NSLock()
     private var active = false
@@ -89,7 +88,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
             // Heartbeat: only push when at least 1 viewer is connected and ReplayKit paused delivery
             let hasViewers = currentPeers.contains { $0.hasActiveViewer }
-            if hasViewers && timeSinceLastFrame > 1.5 && timeSinceHeartbeat > 1.8, let pixel = lastPixel {
+            if hasViewers && timeSinceLastFrame > 1.0 && timeSinceHeartbeat > 1.1, let pixel = lastPixel {
                 self.lock.lock()
                 self.lastHeartbeatFrame = now
                 self.lock.unlock()
@@ -205,8 +204,8 @@ class SampleHandler: RPBroadcastSampleHandler {
         guard self.active, self.config == nil else { return }
         self.config = c
         remoteLog("startWithConfig() starting LivePeer for room: \(c.room.id)")
-        // Optimal bitrate for 384x384 @ 15fps minimap: ~220-450 kbps (cuts radio & encoder heat by >60%)
-        let bitrate = Int(220_000 + c.quality * 280_000)
+        // Balanced bitrate for 384x384 @ 15fps minimap (~616 kbps at 0.7): absorbs teamfight IDR keyframes cleanly
+        let bitrate = Int(350_000 + c.quality * 380_000)
         let cappedFPS = max(8, min(15, Int(c.fps)))
         
         let primarySlots = [0, 1, 2, 3, 4, 5]

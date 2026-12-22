@@ -34,6 +34,7 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
     private static var sharedSource: RTCVideoSource?
     private static var sharedCapturer: RTCVideoCapturer?
     private static var sharedTrack: RTCVideoTrack?
+    private static var lastTimestampNs: Int64 = 0
 
     static func pushFrame(_ buffer: CVPixelBuffer, timeNs: Int64) {
         sourceLock.lock()
@@ -41,8 +42,11 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
             sourceLock.unlock()
             return
         }
+        // Enforce strictly monotonic timestamps so syncTimer heartbeat & live capture never collide
+        let safeNs = max(timeNs, lastTimestampNs + 1_000_000)
+        lastTimestampNs = safeNs
         sourceLock.unlock()
-        source.capturer(cap, didCapture: RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: timeNs))
+        source.capturer(cap, didCapture: RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: safeNs))
     }
 
     static func resetSharedSource() {
@@ -50,6 +54,7 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
         sharedTrack = nil
         sharedCapturer = nil
         sharedSource = nil
+        lastTimestampNs = 0
         sourceLock.unlock()
     }
     let slot: Int
@@ -304,7 +309,7 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
                 lastWsPing = Date()
                 wsSendJSON(["op": "ping"], on: task)
             }
-            if Date().timeIntervalSince(signalSuccess) > 25 {
+            if Date().timeIntervalSince(signalSuccess) > 38 {
                 dropWebSocket(task)
             }
             return
@@ -427,7 +432,8 @@ final class LivePeer: NSObject, RTCPeerConnectionDelegate {
         if publisher {
             Self.sourceLock.lock()
             if Self.sharedSource == nil {
-                let src = Self.factory.videoSource(forScreenCast: true)
+                // Use real-time video pacer (forScreenCast: false) so keyframe bursts never stall FPS to 0
+                let src = Self.factory.videoSource(forScreenCast: false)
                 Self.sharedSource = src
                 Self.sharedCapturer = RTCVideoCapturer(delegate: src)
             }

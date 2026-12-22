@@ -31,7 +31,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.webrtc.JavaI420Buffer
-import org.webrtc.VideoFrame
 import vn.nguyenban.nbwebmap.MainActivity
 import vn.nguyenban.nbwebmap.R
 import vn.nguyenban.nbwebmap.model.AppConstants
@@ -227,7 +226,7 @@ class ScreenBroadcastService : Service() {
         synchronized(lock) {
             if (!active || config != null) return
             config = c
-            val bitrate = (220_000 + c.quality * 280_000).toInt()
+            val bitrate = (350_000 + c.quality * 380_000).toInt()
             val cappedFps = c.fps.toInt().coerceIn(8, 15)
             builtPeers = (0..5).map { slot ->
                 LivePeer(
@@ -305,8 +304,8 @@ class ScreenBroadcastService : Service() {
             val nowNs = System.nanoTime()
             val hasViewers = peers.any { it.hasActiveViewer }
             val hbBuf = if (config?.room?.id != null && hasViewers && lastI420 != null &&
-                (nowNs - lastFrameNs > 1_500_000_000L) &&
-                (nowNs - lastHeartbeatNs > 1_800_000_000L)
+                (nowNs - lastFrameNs > 1_000_000_000L) &&
+                (nowNs - lastHeartbeatNs > 1_100_000_000L)
             ) {
                 lastHeartbeatNs = nowNs
                 lastI420?.also { it.retain() }
@@ -314,9 +313,7 @@ class ScreenBroadcastService : Service() {
             SyncSnapshot(config?.room?.id, hbBuf, nowNs)
         }
         if (snap.hbBuf != null) {
-            val frame = VideoFrame(snap.hbBuf, 0, snap.nowNs)
-            LivePeer.pushFrame(frame)
-            frame.release()
+            LivePeer.pushFrame(snap.hbBuf, 0, snap.nowNs)
         }
         if (snap.roomId == null) {
             requestServerAutoPair()
@@ -388,9 +385,7 @@ class ScreenBroadcastService : Service() {
                 lastI420 = i420
             }
 
-            val frame = VideoFrame(i420, 0, nowNs)
-            LivePeer.pushFrame(frame)
-            frame.release()
+            LivePeer.pushFrame(i420, 0, nowNs)
         } finally {
             image.close()
         }
