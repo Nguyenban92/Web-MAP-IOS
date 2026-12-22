@@ -30,7 +30,9 @@ export class WSConnection extends EventEmitter {
     super();
     this.socket = socket;
     this.closed = false;
+    this.cleanClose = false;
     this.alive = true;
+    this.missedPings = 0;
     this.buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
     this.fragments = [];
     this.fragmentOpcode = 0;
@@ -39,6 +41,7 @@ export class WSConnection extends EventEmitter {
     socket.setTimeout(0);
 
     socket.on('data', chunk => this._onData(chunk));
+    socket.on('end', () => this._finish());
     socket.on('close', () => this._finish());
     socket.on('error', () => this._finish());
 
@@ -80,9 +83,11 @@ export class WSConnection extends EventEmitter {
       if (!this.socket.destroyed) {
         this.socket.write(encodeFrame(0x8, payload));
         this.socket.end();
+        const s = this.socket;
+        setTimeout(() => { if (!s.destroyed) s.destroy(); }, 50).unref();
       }
     } catch {}
-    this.emit('close');
+    this.emit('close', { clean: this.cleanClose });
   }
 
   _finish() {
@@ -91,12 +96,13 @@ export class WSConnection extends EventEmitter {
     try {
       if (!this.socket.destroyed) this.socket.destroy();
     } catch {}
-    this.emit('close');
+    this.emit('close', { clean: this.cleanClose });
   }
 
   _onData(chunk) {
     if (this.closed) return;
     this.alive = true;
+    this.missedPings = 0;
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
     if (this.buffer.length > MAX_PAYLOAD * 2) {
       this.close(1009, 'Message too big');
@@ -154,7 +160,9 @@ export class WSConnection extends EventEmitter {
       }
 
       if (opcode === 0x8) {
-        // Close frame
+        // Close frame from peer: normal/going-away codes indicate intentional disconnect
+        const code = unmasked.length >= 2 ? unmasked.readUInt16BE(0) : 1005;
+        this.cleanClose = code === 1000 || code === 1001 || code === 1005;
         this.close(1000);
         return;
       } else if (opcode === 0x9) {
@@ -166,6 +174,7 @@ export class WSConnection extends EventEmitter {
       } else if (opcode === 0xA) {
         // Pong
         this.alive = true;
+        this.missedPings = 0;
         continue;
       }
 

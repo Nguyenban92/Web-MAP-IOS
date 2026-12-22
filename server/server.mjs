@@ -118,7 +118,27 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
   function cleanup() {
     for (const [id, r] of rooms) {
       if (expired(r)) { closeRoomSockets(r); rooms.delete(id); }
-      else if (now() - r.lastFrame > 10000) r.frame = null;
+      else {
+        if (now() - r.lastFrame > 10000) r.frame = null;
+        if (r.rtcSlots) {
+          let changed = false;
+          r.rtcSlots.forEach((slot, idx) => {
+            if (slot.viewer && now() - slot.viewerAt > 25000) {
+              r.viewerSlots?.delete(slot.viewer);
+              slot.viewer = null;
+              slot.viewerName = null;
+              slot.epoch++;
+              slot.offer = null;
+              slot.answer = null;
+              slot.publisherCandidates = [];
+              slot.viewerCandidates = [];
+              pushSlotState(r, id, idx);
+              changed = true;
+            }
+          });
+          if (changed) pushRoomStatus(r);
+        }
+      }
     }
     for (const [key, value] of pairs) if (now() > value.until || !rooms.has(value.id)) pairs.delete(key);
     for (const [key, value] of rates) if (now() >= value.until) rates.delete(key);
@@ -129,7 +149,11 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
       if (!r.wsClients) continue;
       for (const c of [...r.wsClients]) {
         if (c.ws.closed) { r.wsClients.delete(c); continue; }
-        if (!c.ws.alive) { c.ws._finish(); continue; }
+        if (!c.ws.alive) {
+          c.ws.missedPings = (c.ws.missedPings || 0) + 1;
+          // Allow 1 missed ping (~40s tolerance) for throttled mobile background sockets
+          if (c.ws.missedPings >= 2) { c.ws._finish(); continue; }
+        }
         c.ws.alive = false;
         c.ws.ping();
       }
@@ -428,7 +452,10 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
       if (!ws) return;
 
       const rawSlot = url.searchParams.get('slot');
-      const parsedSlot = rawSlot !== null && rawSlot !== '' ? Number(rawSlot) : (isPub ? 0 : null);
+      let parsedSlot = rawSlot !== null && rawSlot !== '' ? Number(rawSlot) : (isPub ? 0 : null);
+      if (!isPub && parsedSlot === null && room.viewerSlots?.has(key)) {
+        parsedSlot = room.viewerSlots.get(key);
+      }
       const client = { ws, role, publisher: isPub, key, slot: Number.isInteger(parsedSlot) ? parsedSlot : null };
       room.wsClients ||= new Set();
       room.wsClients.add(client);
@@ -436,7 +463,7 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
       if (role === 'status') {
         ws.sendJSON({ type: 'status', data: roomStatus(room) });
       } else if (role === 'rtc') {
-        if (isPub && Number.isInteger(client.slot)) {
+        if ((isPub || isViewer) && Number.isInteger(client.slot)) {
           try {
             const st = rtc(room, id, key, 'GET', undefined, client.slot);
             ws.sendJSON({ type: 'state', data: st });
@@ -451,11 +478,10 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
           try { msg = JSON.parse(text); } catch { ws.sendJSON({ type: 'error', status: 400, error: 'Invalid JSON' }); return; }
           if (!msg || typeof msg !== 'object') return;
           if (msg.op === 'ping') {
-            if (isPub && Number.isInteger(client.slot)) {
-              try { rtc(room, id, key, 'GET', undefined, client.slot); } catch {}
-            } else if (!isPub && Number.isInteger(client.slot)) {
-              try { rtc(room, id, key, 'GET', undefined, client.slot); } catch {}
-            }
+            try {
+              const st = rtc(room, id, key, 'GET', undefined, client.slot);
+              if (Number.isInteger(st.slot)) client.slot = st.slot;
+            } catch {}
             ws.sendJSON({ type: 'pong' });
             return;
           }
@@ -478,9 +504,12 @@ export function createApp({ adminKey, publisherKeys = '', publicURL, now = Date.
         });
       }
 
-      ws.on('close', () => {
+      ws.on('close', (info = {}) => {
         room.wsClients?.delete(client);
-        if (role === 'rtc' && !isPub && Number.isInteger(client.slot) && rooms.get(id) === room) {
+        // Only tear down WebRTC immediately on intentional clean close (tab closed / explicit disconnect).
+        // On abnormal drops (mobile background throttle, 4G switch, proxy timeout), keep the active
+        // WebRTC slot alive for the 25s lease so the live video stream does not stall/freeze.
+        if (info.clean && role === 'rtc' && !isPub && Number.isInteger(client.slot) && rooms.get(id) === room) {
           const stillConnected = [...(room.wsClients || [])].some(c => c.role === 'rtc' && c.key === key && !c.ws.closed);
           if (!stillConnected) {
             try {
